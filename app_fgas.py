@@ -27,6 +27,46 @@ TEMPLATE_FGAS_PATH = "Report_FGAS_modello.docx"
 OUTPUT_DIR = "Report_FGAS_Generati_2026"
 FIRMA_PATH = "firma.jpg"
 
+
+def resolve_template_path() -> str | None:
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        TEMPLATE_FGAS_PATH,
+        os.path.join(base_dir, TEMPLATE_FGAS_PATH),
+        "Report_FGAS_Modello.docx",
+        os.path.join(base_dir, "Report_FGAS_Modello.docx"),
+    ]
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    for folder in (".", base_dir):
+        if os.path.isdir(folder):
+            for fn in os.listdir(folder):
+                if fn.lower() == "report_fgas_modello.docx":
+                    return os.path.join(folder, fn)
+    return None
+
+
+def resolve_firma_path() -> str | None:
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        FIRMA_PATH,
+        os.path.join(base_dir, FIRMA_PATH),
+        "firma.png",
+        os.path.join(base_dir, "firma.png"),
+        "Firma.jpg",
+        os.path.join(base_dir, "Firma.jpg"),
+    ]
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    for folder in (".", base_dir):
+        if os.path.isdir(folder):
+            for fn in os.listdir(folder):
+                if fn.lower().startswith("firma.") and fn.lower().endswith((".jpg", ".jpeg", ".png")):
+                    return os.path.join(folder, fn)
+    return None
+
 MESI_ITALIANI = {
     1: "01_Gennaio",
     2: "02_Febbraio",
@@ -275,8 +315,8 @@ def salva_su_excel(
         wb = openpyxl.load_workbook(abs_target)
         foglio = (
             "Elenco di FGAS"
-            if "Elenco di FGAS" in wb.sheet_names
-            else wb.sheet_names[0]
+            if "Elenco di FGAS" in wb.sheetnames
+            else wb.sheetnames[0]
         )
         ws = wb[foglio]
 
@@ -708,10 +748,11 @@ def genera_report_docx(
     scadenza_custom=None,
 ):
     os.makedirs(target_dir, exist_ok=True)
-    if not os.path.exists(TEMPLATE_FGAS_PATH):
-        return None, "Template Word non trovato."
+    tpl_path = resolve_template_path()
+    if not tpl_path:
+        return None, f"Template Word '{TEMPLATE_FGAS_PATH}' non trovato in '{os.getcwd()}'."
 
-    doc = Document(TEMPLATE_FGAS_PATH)
+    doc = Document(tpl_path)
     data_str = (
         data_intervento_custom
         if data_intervento_custom
@@ -748,6 +789,7 @@ def genera_report_docx(
             if k in p.text:
                 p.text = p.text.replace(k, str(v))
 
+    firma_path = resolve_firma_path()
     firma_inserita = False
     for t in doc.tables:
         for r in t.rows:
@@ -756,8 +798,8 @@ def genera_report_docx(
                     for p in c.paragraphs:
                         if "{{FIRMA}}" in p.text:
                             p.text = p.text.replace("{{FIRMA}}", "")
-                    if os.path.exists(FIRMA_PATH):
-                        _inserisci_firma_in_cella(c, FIRMA_PATH)
+                    if firma_path:
+                        _inserisci_firma_in_cella(c, firma_path)
                         firma_inserita = True
                     continue
 
@@ -766,12 +808,12 @@ def genera_report_docx(
                         if k in p.text:
                             p.text = p.text.replace(k, str(v))
 
-    if not firma_inserita and os.path.exists(FIRMA_PATH):
+    if not firma_inserita and firma_path:
         for t in doc.tables:
             for r in t.rows:
                 for c in r.cells:
                     if c.text.strip().lower().startswith("firma"):
-                        _inserisci_firma_in_cella(c, FIRMA_PATH)
+                        _inserisci_firma_in_cella(c, firma_path)
                         firma_inserita = True
                         break
                 if firma_inserita:
@@ -795,8 +837,8 @@ def genera_zip_mensile_anno_corrente(
     """
     Genera l'archivio ZIP diviso per mese basandosi sui record univoci su fgasnum.
     """
-    if not os.path.exists(TEMPLATE_FGAS_PATH):
-        return None, 0, "Template Word non trovato."
+    if not resolve_template_path():
+        return None, 0, f"Template Word '{TEMPLATE_FGAS_PATH}' non trovato."
 
     sincronizza_date_da_excel()
     df_unici = leggi_macchine_db()
@@ -1182,6 +1224,13 @@ def render_scheda_unita(row, prefix, oggi, expanded=False):
                     scadenza_custom=data_valida_str,
                 )
 
+                if out_docx and os.path.exists(out_docx):
+                    with open(out_docx, "rb") as f_doc:
+                        st.session_state["last_generated_docx"] = {
+                            "bytes": f_doc.read(),
+                            "filename": os.path.basename(out_docx),
+                            "path": out_docx,
+                        }
                 st.session_state["last_save_feedback"] = {
                     "db_rows": db_rows,
                     "ok_xl": ok_xl,
@@ -1239,16 +1288,26 @@ def main():
 
     feedback = st.session_state.pop("last_save_feedback", None)
     if feedback:
-        msg_docx = (
-            f"Rapportino DOCX pronto: `{feedback['out_docx']}`"
-            if feedback.get("out_docx")
-            else f"Errore DOCX: {feedback.get('err_docx')}"
-        )
-        st.success(
-            f"DB aggiornato ({feedback.get('db_rows', 0)} record). {feedback.get('msg_xl', '')} | {msg_docx}"
-        )
+        if feedback.get("out_docx"):
+            st.success(
+                f"DB aggiornato ({feedback.get('db_rows', 0)} record). {feedback.get('msg_xl', '')} | Rapportino DOCX generato: `{feedback['out_docx']}`"
+            )
+        else:
+            st.error(
+                f"DB aggiornato ({feedback.get('db_rows', 0)} record), ma rapportino DOCX NON generato: {feedback.get('err_docx')}"
+            )
         if not feedback.get("ok_xl"):
             st.warning(feedback.get("msg_xl", ""))
+
+    last_docx = st.session_state.get("last_generated_docx")
+    if last_docx and last_docx.get("bytes"):
+        st.download_button(
+            label=f"⬇️ Scarica Ultimo Rapportino Firmato ({last_docx['filename']})",
+            data=last_docx["bytes"],
+            file_name=last_docx["filename"],
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            key="download_ultimo_rapportino_docx",
+        )
 
     oggi = datetime.now()
 
