@@ -8,6 +8,7 @@ from datetime import datetime
 
 from docx import Document
 from docx.shared import Inches
+import openpyxl
 import pandas as pd
 import streamlit as st
 
@@ -16,10 +17,10 @@ st.set_page_config(page_title="CBRE GWS - F-GAS Castel Romano", layout="wide")
 DB_PATH = "castel_romano.db"
 BACKUP_DIR = "Backup_FGAS"
 CANDIDATE_EXCEL_PATHS = [
+    "F_GAS_Impianti_Attivi_2026_.xlsx",
     "F_GAS_Impianti_Attivi_2026_ (3).xlsx",
     "F_GAS_Impianti_Attivi_2026_ (2).xlsx",
     "F_GAS_Impianti_Attivi_2026_ (1).xlsx",
-    "F_GAS_Impianti_Attivi_2026_.xlsx",
     "F-GAS Impianti attivi 2026.xlsx",
 ]
 TEMPLATE_FGAS_PATH = "Report_FGAS_modello.docx"
@@ -245,29 +246,6 @@ def sincronizza_date_da_excel():
         pass
 
 
-def _scrivi_foglio_excel_sicuro(excel_file: str, foglio: str, df_xl: pd.DataFrame):
-    """
-    Scrive il foglio aggiornato mantenendo gli altri fogli del workbook e salvando
-    su disco in modo affidabile.
-    """
-    abs_target = os.path.abspath(excel_file)
-    os.makedirs(os.path.dirname(abs_target) or ".", exist_ok=True)
-    tmp_path = f"{abs_target}.tmp_{os.getpid()}.xlsx"
-
-    with pd.ExcelFile(abs_target, engine="openpyxl") as xls:
-        all_sheets = {
-            name: pd.read_excel(xls, sheet_name=name) for name in xls.sheet_names
-        }
-
-    all_sheets[foglio] = df_xl
-
-    with pd.ExcelWriter(tmp_path, engine="openpyxl") as writer:
-        for sheet_name, sheet_df in all_sheets.items():
-            sheet_df.to_excel(writer, sheet_name=sheet_name, index=False)
-
-    os.replace(tmp_path, abs_target)
-
-
 def salva_su_excel(
     row_data: dict,
     n_circ: int,
@@ -290,37 +268,58 @@ def salva_su_excel(
     if not os.path.exists(excel_file):
         return False, f"File Excel non trovato: {excel_file}"
 
+    abs_target = os.path.abspath(excel_file)
+    tmp_path = f"{abs_target}.tmp_{os.getpid()}.xlsx"
+
     try:
-        with pd.ExcelFile(excel_file, engine="openpyxl") as xls:
-            foglio = (
-                "Elenco di FGAS"
-                if "Elenco di FGAS" in xls.sheet_names
-                else xls.sheet_names[0]
-            )
-            df_xl = pd.read_excel(xls, sheet_name=foglio)
+        wb = openpyxl.load_workbook(abs_target)
+        foglio = (
+            "Elenco di FGAS"
+            if "Elenco di FGAS" in wb.sheet_names
+            else wb.sheet_names[0]
+        )
+        ws = wb[foglio]
+
+        headers = {}
+        for col_idx in range(1, ws.max_column + 1):
+            val = ws.cell(row=1, column=col_idx).value
+            if val is not None:
+                headers[str(val).strip()] = col_idx
+
+        def ensure_col(col_name: str) -> int:
+            if col_name in headers:
+                return headers[col_name]
+            new_idx = ws.max_column + 1
+            ws.cell(row=1, column=new_idx, value=col_name)
+            headers[col_name] = new_idx
+            return new_idx
+
+        col_fgasnum = headers.get("fgasnum")
+        if not col_fgasnum:
+            return False, f"Colonna 'fgasnum' non trovata nel foglio '{foglio}'."
 
         fgas_target = _normalizza_chiave(row_data.get("id_macchina", ""))
         if not fgas_target:
             return False, "Chiave id_macchina mancante per l'aggiornamento Excel."
 
-        chiavi_xl = pd.Series(
-            [_normalizza_chiave(get_id_macchina(r, idx)) for idx, r in df_xl.iterrows()],
-            index=df_xl.index,
-            dtype=str,
-        )
-        mask = chiavi_xl == fgas_target
+        righe_trovate = []
+        for r_idx in range(2, ws.max_row + 1):
+            cell_val = ws.cell(row=r_idx, column=col_fgasnum).value
+            chiave_riga = _normalizza_chiave(cell_val) or f"FGAS_{r_idx - 1:04d}"
+            if chiave_riga == fgas_target:
+                righe_trovate.append(r_idx)
 
-        if not mask.any():
+        if not righe_trovate:
             return (
                 False,
                 f"Nessuna riga trovata su Excel per chiave '{fgas_target}'.",
             )
 
         col_gas = (
-            "Tipo HCFC" if "Tipo HCFC" in df_xl.columns else "Refrigerante"
+            "Tipo HCFC" if "Tipo HCFC" in headers else "Refrigerante"
         )
         col_ncirc = (
-            "N° Circuiti" if "N° Circuiti" in df_xl.columns else "N_Circuiti"
+            "N° Circuiti" if "N° Circuiti" in headers else "N_Circuiti"
         )
 
         aggiornamenti = {
@@ -341,37 +340,46 @@ def salva_su_excel(
         if desc_val is not None:
             col_desc = (
                 "Descrizione"
-                if "Descrizione" in df_xl.columns
-                else ("Unità" if "Unità" in df_xl.columns else "Descrizione")
+                if "Descrizione" in headers
+                else ("Unità" if "Unità" in headers else "Descrizione")
             )
             aggiornamenti[col_desc] = desc_val
 
         if fgas_attivo_val is not None:
             aggiornamenti["F-Gas?"] = str(fgas_attivo_val).strip().upper()
 
-        if data_verifica_str:
-            if "Data ultima verifica" in df_xl.columns:
-                aggiornamenti["Data ultima verifica"] = data_verifica_str
+        if data_verifica_str and "Data ultima verifica" in headers:
+            aggiornamenti["Data ultima verifica"] = data_verifica_str
 
-        for col_name, val in aggiornamenti.items():
-            if col_name not in df_xl.columns:
-                df_xl[col_name] = None
-            df_xl[col_name] = df_xl[col_name].astype(object)
-            df_xl.loc[mask, col_name] = val
+        for r_idx in righe_trovate:
+            for col_name, val in aggiornamenti.items():
+                c_idx = ensure_col(col_name)
+                ws.cell(row=r_idx, column=c_idx, value=val)
 
-        _scrivi_foglio_excel_sicuro(excel_file, foglio, df_xl)
+        wb.save(tmp_path)
+        wb.close()
+        os.replace(tmp_path, abs_target)
 
-        n_righe = int(mask.sum())
         return (
             True,
-            f"Excel ({foglio}) aggiornato ({n_righe} riga/e) su chiave={fgas_target} [{os.path.abspath(excel_file)}].",
+            f"Excel ({foglio}) aggiornato ({len(righe_trovate)} riga/e) su chiave={fgas_target} [{abs_target}].",
         )
     except PermissionError:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
         return (
             False,
-            f"File Excel bloccato o aperto altrove: {os.path.abspath(excel_file)}",
+            f"File Excel bloccato o aperto altrove: {abs_target}",
         )
     except Exception as e:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
         return False, f"Errore aggiornamento Excel: {e}"
 
 
@@ -1201,7 +1209,7 @@ def main():
             dest_xl = (
                 excel_attivo
                 if os.path.exists(excel_attivo)
-                else "F_GAS_Impianti_Attivi_2026_ (3).xlsx"
+                else "F_GAS_Impianti_Attivi_2026_.xlsx"
             )
             with open(dest_xl, "wb") as f:
                 f.write(uploaded_xl.getbuffer())
@@ -1242,12 +1250,66 @@ def main():
         if not feedback.get("ok_xl"):
             st.warning(feedback.get("msg_xl", ""))
 
+    oggi = datetime.now()
+
+    with st.expander("📦 Generazione Massiva Rapportini F-GAS Divisi per Mese (ZIP)", expanded=False):
+        b1, b2, b3 = st.columns([1, 1, 2])
+        with b1:
+            anno_batch = st.number_input(
+                "Anno di riferimento",
+                min_value=2020,
+                max_value=2035,
+                value=oggi.year,
+                step=1,
+                key="anno_batch_mensile",
+            )
+        with b2:
+            solo_attivi_batch = st.checkbox(
+                "Solo F-Gas attivi (S)",
+                value=True,
+                key="solo_attivi_batch_mensile",
+            )
+        with b3:
+            st.write("")
+            st.write("")
+            btn_gen_mese = st.button(
+                "📂 Genera Tutti gli F-GAS Divisi per Mese (ZIP)",
+                key="btn_genera_fgas_per_mese",
+            )
+
+        if btn_gen_mese:
+            with st.spinner("Generazione rapportini divisi per mese in corso..."):
+                zip_bytes, tot_gen, err_zip = genera_zip_mensile_anno_corrente(
+                    anno_corrente=int(anno_batch),
+                    solo_fgas_attivi=bool(solo_attivi_batch),
+                )
+            if err_zip:
+                st.error(err_zip)
+            elif tot_gen == 0:
+                st.warning("Nessun rapportino generato per l'anno selezionato.")
+            else:
+                st.session_state["last_zip_mensile"] = {
+                    "bytes": zip_bytes,
+                    "count": tot_gen,
+                    "anno": int(anno_batch),
+                }
+                st.success(f"Generati {tot_gen} rapportini divisi per mese.")
+
+        zip_cache = st.session_state.get("last_zip_mensile")
+        if zip_cache and zip_cache.get("bytes"):
+            st.download_button(
+                label=f"⬇️ Scarica ZIP Mensile {zip_cache['anno']} ({zip_cache['count']} file)",
+                data=zip_cache["bytes"],
+                file_name=f"Report_FGAS_Mensili_{zip_cache['anno']}.zip",
+                mime="application/zip",
+                key="download_zip_mensile_fgas",
+            )
+
     df_macchine = leggi_macchine_db()
     if df_macchine.empty:
         st.warning("Nessun impianto trovato nel database.")
         return
 
-    oggi = datetime.now()
     tot_impianti = len(df_macchine)
     completati = int(
         (df_macchine["stato_compilazione"] == "Completato").sum()
